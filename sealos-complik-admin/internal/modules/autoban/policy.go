@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"sealos-complik-admin/internal/infra/k8s"
 	"sealos-complik-admin/internal/modules/projectconfig"
 )
 
@@ -15,6 +16,8 @@ const (
 	defaultOperatorName = "system/autoban"
 	defaultReasonPrefix = "Admin auto-ban"
 )
+
+var defaultNamespaceDenylist = append([]string(nil), k8s.ProtectedNamespaces...)
 
 type Policy struct {
 	Enabled              bool
@@ -46,10 +49,11 @@ type policyRepository interface {
 
 func defaultPolicy() Policy {
 	return Policy{
-		Enabled:      false,
-		DryRun:       true,
-		OperatorName: defaultOperatorName,
-		ReasonPrefix: defaultReasonPrefix,
+		Enabled:           false,
+		DryRun:            true,
+		OperatorName:      defaultOperatorName,
+		ReasonPrefix:      defaultReasonPrefix,
+		NamespaceDenylist: append([]string(nil), defaultNamespaceDenylist...),
 	}
 }
 
@@ -127,27 +131,27 @@ func decodePolicy(data []byte, policy *Policy) error {
 		policy.ReasonPrefix = raw.ReasonPrefixSnake
 	}
 
-	if len(raw.ProcessNameAllowlist) > 0 {
+	if raw.ProcessNameAllowlist != nil {
 		policy.ProcessNameAllowlist = raw.ProcessNameAllowlist
-	} else if len(raw.ProcessNameAllowlistSnake) > 0 {
+	} else if raw.ProcessNameAllowlistSnake != nil {
 		policy.ProcessNameAllowlist = raw.ProcessNameAllowlistSnake
 	}
 
-	if len(raw.ProcessNameDenylist) > 0 {
+	if raw.ProcessNameDenylist != nil {
 		policy.ProcessNameDenylist = raw.ProcessNameDenylist
-	} else if len(raw.ProcessNameDenylistSnake) > 0 {
+	} else if raw.ProcessNameDenylistSnake != nil {
 		policy.ProcessNameDenylist = raw.ProcessNameDenylistSnake
 	}
 
-	if len(raw.NamespaceAllowlist) > 0 {
+	if raw.NamespaceAllowlist != nil {
 		policy.NamespaceAllowlist = raw.NamespaceAllowlist
-	} else if len(raw.NamespaceAllowlistSnake) > 0 {
+	} else if raw.NamespaceAllowlistSnake != nil {
 		policy.NamespaceAllowlist = raw.NamespaceAllowlistSnake
 	}
 
-	if len(raw.NamespaceDenylist) > 0 {
+	if raw.NamespaceDenylist != nil {
 		policy.NamespaceDenylist = raw.NamespaceDenylist
-	} else if len(raw.NamespaceDenylistSnake) > 0 {
+	} else if raw.NamespaceDenylistSnake != nil {
 		policy.NamespaceDenylist = raw.NamespaceDenylistSnake
 	}
 
@@ -209,7 +213,29 @@ func normalizePolicy(policy *Policy) {
 	policy.ProcessNameAllowlist = trimStrings(policy.ProcessNameAllowlist)
 	policy.ProcessNameDenylist = trimStrings(policy.ProcessNameDenylist)
 	policy.NamespaceAllowlist = trimStrings(policy.NamespaceAllowlist)
-	policy.NamespaceDenylist = trimStrings(policy.NamespaceDenylist)
+	policy.NamespaceDenylist = mergeUniqueStrings(
+		defaultNamespaceDenylist,
+		trimStrings(policy.NamespaceDenylist),
+	)
+}
+
+func mergeUniqueStrings(groups ...[]string) []string {
+	result := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, group := range groups {
+		for _, value := range group {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			if _, exists := seen[value]; exists {
+				continue
+			}
+			seen[value] = struct{}{}
+			result = append(result, value)
+		}
+	}
+	return result
 }
 
 func trimStrings(values []string) []string {
@@ -234,7 +260,7 @@ func trimStrings(values []string) []string {
 
 func (p Policy) allowsNamespace(namespace string) bool {
 	trimmedNamespace := strings.TrimSpace(namespace)
-	if trimmedNamespace == "" {
+	if !k8s.AllowsTenantNamespaceLock(trimmedNamespace) {
 		return false
 	}
 
@@ -252,18 +278,34 @@ func (p Policy) allowsNamespace(namespace string) bool {
 func (p Policy) allowsProcessName(processName string) bool {
 	trimmedProcessName := strings.TrimSpace(processName)
 	if trimmedProcessName == "" {
-		return true
-	}
-
-	if slices.Contains(p.ProcessNameDenylist, trimmedProcessName) {
 		return false
 	}
 
-	if len(p.ProcessNameAllowlist) == 0 {
-		return true
+	if containsProcessName(p.ProcessNameDenylist, trimmedProcessName) {
+		return false
 	}
 
-	return slices.Contains(p.ProcessNameAllowlist, trimmedProcessName)
+	return containsProcessName(p.ProcessNameAllowlist, trimmedProcessName)
+}
+
+func containsProcessName(names []string, processName string) bool {
+	for _, name := range names {
+		if strings.EqualFold(exactProcessName(name), processName) {
+			return true
+		}
+	}
+	return false
+}
+
+func exactProcessName(value string) string {
+	trimmed := strings.TrimSpace(value)
+	const prefix = "(?i)^"
+	const suffix = "$"
+	if strings.HasPrefix(trimmed, prefix) && strings.HasSuffix(trimmed, suffix) &&
+		len(trimmed) > len(prefix)+len(suffix) {
+		return trimmed[len(prefix) : len(trimmed)-len(suffix)]
+	}
+	return trimmed
 }
 
 func (p Policy) allowsSource(source Source) bool {

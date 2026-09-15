@@ -15,6 +15,10 @@ import (
 const (
 	pingTimeout           = 5 * time.Second
 	maxDatabaseNameLength = 64
+	maxOpenConnections    = 25
+	maxIdleConnections    = 5
+	connectionMaxLifetime = 30 * time.Minute
+	connectionMaxIdleTime = 5 * time.Minute
 )
 
 var client *gorm.DB
@@ -69,6 +73,24 @@ func createDatabase(cfg config.DatabaseConfig) error {
 // Get returns the initialized shared database connection.
 func Get() *gorm.DB {
 	return client
+}
+
+// CheckReady verifies that the shared database connection is still usable.
+func CheckReady(ctx context.Context) error {
+	if client == nil {
+		return errors.New("database is not initialized")
+	}
+
+	sqlDB, err := client.DB()
+	if err != nil {
+		return fmt.Errorf("get sql db: %w", err)
+	}
+
+	if err := sqlDB.PingContext(ctx); err != nil {
+		return fmt.Errorf("ping database: %w", err)
+	}
+
+	return nil
 }
 
 // Close closes the shared database connection if it has been initialized.
@@ -131,6 +153,10 @@ func ValidateConfig(cfg config.DatabaseConfig) error {
 		return errors.New("database username is required")
 	}
 
+	if strings.TrimSpace(cfg.Password) == "" {
+		return errors.New("database password is required")
+	}
+
 	if cfg.Name == "" {
 		return errors.New("database name is required")
 	}
@@ -181,6 +207,10 @@ func open(dsn string) (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get sql db: %w", err)
 	}
+	sqlDB.SetMaxOpenConns(maxOpenConnections)
+	sqlDB.SetMaxIdleConns(maxIdleConnections)
+	sqlDB.SetConnMaxLifetime(connectionMaxLifetime)
+	sqlDB.SetConnMaxIdleTime(connectionMaxIdleTime)
 
 	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 	defer cancel()

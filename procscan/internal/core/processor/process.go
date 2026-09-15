@@ -21,49 +21,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bearslyricattack/CompliK/procscan/internal/container"
+	procscanrules "github.com/bearslyricattack/CompliK/procscan/internal/rules"
 	legacy "github.com/bearslyricattack/CompliK/procscan/pkg/logger/legacy"
 	"github.com/bearslyricattack/CompliK/procscan/pkg/models"
 	"github.com/sirupsen/logrus"
 )
 
-type compiledRules struct {
-	blacklistProcesses  []*regexp.Regexp
-	blacklistKeywords   []*regexp.Regexp
-	whitelistProcesses  []*regexp.Regexp
-	whitelistCommands   []*regexp.Regexp
-	whitelistNamespaces []*regexp.Regexp
-	whitelistPodNames   []*regexp.Regexp
-}
-
 type Processor struct {
 	ProcPath string
-	rules    compiledRules
+	matcher  *procscanrules.Matcher
+	revision uint64
 	mu       sync.RWMutex
-}
-
-// compileRules compiles a list of regex patterns into compiled regular expressions
-func compileRules(patterns []string) []*regexp.Regexp {
-	regexps := make([]*regexp.Regexp, 0, len(patterns))
-	for _, pattern := range patterns {
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			legacy.L.WithFields(logrus.Fields{"rule": pattern}).
-				WithError(err).
-				Warn("Invalid regex pattern, skipping")
-			continue
-		}
-
-		regexps = append(regexps, re)
-	}
-
-	return regexps
 }
 
 // NewProcessor creates a new processor instance with the given configuration
@@ -74,19 +48,33 @@ func NewProcessor(config *models.Config) *Processor {
 }
 
 // UpdateConfig updates the processor's detection rules from the new configuration
-func (p *Processor) UpdateConfig(config *models.Config) {
+func (p *Processor) UpdateConfig(config *models.Config) error {
+	var matcher *procscanrules.Matcher
+	if config.ProcscanRules.RulesetRevision > 0 {
+		compiled, err := procscanrules.Compile(config.ProcscanRules)
+		if err != nil {
+			return fmt.Errorf("compile procscan rules: %w", err)
+		}
+		matcher = compiled
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.matcher = matcher
+	p.revision = config.ProcscanRules.RulesetRevision
+	return nil
+}
 
-	rules := config.DetectionRules
-	p.rules = compiledRules{
-		blacklistProcesses:  compileRules(rules.Blacklist.Processes),
-		blacklistKeywords:   compileRules(rules.Blacklist.Keywords),
-		whitelistProcesses:  compileRules(rules.Whitelist.Processes),
-		whitelistCommands:   compileRules(rules.Whitelist.Commands),
-		whitelistNamespaces: compileRules(rules.Whitelist.Namespaces),
-		whitelistPodNames:   compileRules(rules.Whitelist.PodNames),
-	}
+func (p *Processor) Ready() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.matcher != nil && p.revision > 0
+}
+
+func (p *Processor) RulesetRevision() uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.revision
 }
 
 // GetAllProcesses returns a list of all process IDs from the proc filesystem
@@ -113,20 +101,7 @@ func (p *Processor) GetAllProcesses() ([]int, error) {
 	return pids, nil
 }
 
-// matchAny checks if text matches any of the provided regular expressions
-// Returns true and the matching pattern if found, false and empty string otherwise
-func matchAny(text string, regexps []*regexp.Regexp) (bool, string) {
-	for _, re := range regexps {
-		if re.MatchString(text) {
-			return true, re.String()
-		}
-	}
-
-	return false, ""
-}
-
-// AnalyzeProcess returns process info for blacklist hits after whitelist checks.
-// This function queries container info on-demand instead of using cache
+// AnalyzeProcess returns process info for structured rule hits after exemption checks.
 func (p *Processor) AnalyzeProcess(pid int) (*models.ProcessInfo, error) {
 	procDir := filepath.Join(p.ProcPath, strconv.Itoa(pid))
 	cmdlineFile := filepath.Join(procDir, "cmdline")
@@ -154,20 +129,19 @@ func (p *Processor) AnalyzeProcess(pid int) (*models.ProcessInfo, error) {
 	})
 	procLogger.Debug("Starting process analysis,Process Info:")
 
-	// Step 1: Check if process matches blacklist
-	isBlacklisted, message := p.isBlacklisted(processName, cmdline)
-	if !isBlacklisted {
-		procLogger.Debug("Process not in blacklist, skipping")
+	matchResult, revision, structured := p.matchStructured(procscanrules.Sample{
+		ProcessName: processName,
+		Command:     cmdline,
+	})
+	if !structured || matchResult == nil {
+		if structured {
+			procLogger.Debug("Process did not match an enabled rule or was exempted")
+		}
 		return nil, nil
 	}
+	message := fmt.Sprintf("process matched rule %q", matchResult.PrimaryRule.ID)
 
-	procLogger.WithField("reason", message).Info("Process matched blacklist rule")
-
-	// Step 2: Check process whitelist
-	if p.isProcessWhitelisted(processName, cmdline) {
-		procLogger.Info("Process matched whitelist")
-		return nil, nil
-	}
+	procLogger.WithField("reason", message).Info("Process matched detection rule")
 
 	// Step 3: Identify container main process
 	mainProcessPID := pid
@@ -199,16 +173,22 @@ func (p *Processor) AnalyzeProcess(pid int) (*models.ProcessInfo, error) {
 	containerID := p.getContainerIDFromPID(mainProcessPID)
 
 	// Step 5: Query container info on-demand when container metadata is available.
-	var podName, namespace string
+	var podName, namespace, podUID string
+	attributionStatus := "resolved"
+	attributionReason := ""
 	if containerID == "" {
+		attributionStatus = "unresolved"
+		attributionReason = "container_id_missing"
 		procLogger.WithFields(logrus.Fields{
 			"container_metadata_degraded": true,
 			"container_metadata_reason":   "container_id_missing",
 			"main_process_pid":            mainProcessPID,
 		}).Warn("Unable to determine container ID, continue alerting without container metadata")
 	} else {
-		podName, namespace, err = container.GetContainerInfo(containerID)
+		podName, namespace, podUID, err = container.GetContainerInfo(containerID)
 		if err != nil {
+			attributionStatus = "unresolved"
+			attributionReason = "cri_lookup_failed"
 			procLogger.WithFields(logrus.Fields{
 				"containerID":                 containerID,
 				"container_metadata_degraded": true,
@@ -219,29 +199,47 @@ func (p *Processor) AnalyzeProcess(pid int) (*models.ProcessInfo, error) {
 
 			podName = ""
 			namespace = ""
+		} else if strings.TrimSpace(namespace) == "" {
+			attributionStatus = "unresolved"
+			attributionReason = "namespace_missing"
 		}
 	}
 
-	// Step 6: Check infrastructure whitelist
-	if (namespace != "" || podName != "") && p.isInfraWhitelisted(namespace, podName) {
-		procLogger.WithFields(logrus.Fields{
-			"namespace": namespace,
-			"pod":       podName,
-		}).Info("Infrastructure matched whitelist")
-
-		return nil, nil
-	}
-
-	processInfo := &models.ProcessInfo{
-		PID:         pid,
+	matchResult, revision, _ = p.matchStructured(procscanrules.Sample{
 		ProcessName: processName,
 		Command:     cmdline,
-		Timestamp:   time.Now().Format(time.RFC3339),
-		ContainerID: displayValueOrUnknown(containerID),
-		Message:     message,
-		PodName:     displayValueOrUnknown(podName),
-		Namespace:   displayValueOrUnknown(namespace),
-		IsIllegal:   true,
+		Namespace:   namespace,
+		PodName:     podName,
+	})
+	if matchResult == nil {
+		procLogger.Info("Process or infrastructure matched an exemption")
+		return nil, nil
+	}
+	message = fmt.Sprintf("process matched rule %q", matchResult.PrimaryRule.ID)
+
+	processInfo := &models.ProcessInfo{
+		PID:               pid,
+		ProcessName:       processName,
+		Command:           cmdline,
+		Timestamp:         time.Now().Format(time.RFC3339),
+		ProcessStartTime:  p.getProcessStartTime(pid),
+		ContainerID:       containerID,
+		Message:           message,
+		PodName:           podName,
+		PodUID:            podUID,
+		Namespace:         namespace,
+		IsIllegal:         true,
+		RulesetRevision:   revision,
+		AttributionStatus: attributionStatus,
+		AttributionReason: attributionReason,
+	}
+	if matchResult != nil {
+		processInfo.PrimaryRuleID = matchResult.PrimaryRule.ID
+		processInfo.MatchedRuleIDs = append([]string{}, matchResult.MatchedRuleIDs...)
+		processInfo.MatchType = matchResult.PrimaryRule.MatchType
+		processInfo.MatchRule = matchResult.PrimaryRule.Pattern
+		processInfo.Severity = matchResult.PrimaryRule.Severity
+		processInfo.RuleAction = matchResult.PrimaryRule.Action
 	}
 
 	// Step 7: Confirmed as suspicious process
@@ -256,47 +254,35 @@ func (p *Processor) AnalyzeProcess(pid int) (*models.ProcessInfo, error) {
 	return processInfo, nil
 }
 
-// isBlacklisted checks if a process name or command line matches blacklist rules
-func (p *Processor) isBlacklisted(processName, cmdline string) (bool, string) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
-	if matched, rule := matchAny(processName, p.rules.blacklistProcesses); matched {
-		return true, fmt.Sprintf("进程名 '%s' 命中黑名单规则 '%s'", processName, rule)
+func (p *Processor) getProcessStartTime(pid int) string {
+	statPath := filepath.Join(p.ProcPath, strconv.Itoa(pid), "stat")
+	data, err := os.ReadFile(statPath)
+	if err != nil {
+		return ""
 	}
 
-	if matched, rule := matchAny(cmdline, p.rules.blacklistKeywords); matched {
-		return true, fmt.Sprintf("命令行命中关键词黑名单规则 '%s'", rule)
+	content := string(data)
+	closeParen := strings.LastIndexByte(content, ')')
+	if closeParen < 0 || closeParen+2 >= len(content) {
+		return ""
 	}
 
-	return false, ""
-}
-
-// isProcessWhitelisted checks if a process is whitelisted by name or command
-func (p *Processor) isProcessWhitelisted(processName, cmdline string) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return matchAnyBool(processName, p.rules.whitelistProcesses) ||
-		matchAnyBool(cmdline, p.rules.whitelistCommands)
-}
-
-// isInfraWhitelisted checks if namespace or pod name is whitelisted
-func (p *Processor) isInfraWhitelisted(namespace, podName string) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return matchAnyBool(namespace, p.rules.whitelistNamespaces) ||
-		matchAnyBool(podName, p.rules.whitelistPodNames)
-}
-
-// matchAnyBool is a simplified version of matchAny that only returns a boolean
-func matchAnyBool(text string, regexps []*regexp.Regexp) bool {
-	for _, re := range regexps {
-		if re.MatchString(text) {
-			return true
-		}
+	// After the command name, fields start at /proc stat field 3.
+	fields := strings.Fields(content[closeParen+2:])
+	if len(fields) <= 19 {
+		return ""
 	}
 
-	return false
+	return fields[19]
+}
+
+func (p *Processor) matchStructured(sample procscanrules.Sample) (*procscanrules.MatchResult, uint64, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.matcher == nil {
+		return nil, 0, false
+	}
+	return p.matcher.Match(sample), p.revision, true
 }
 
 // getProcessName extracts the process name from command line

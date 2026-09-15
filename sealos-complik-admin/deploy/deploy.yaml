@@ -38,6 +38,9 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -57,13 +60,14 @@ subjects:
 
 ---
 apiVersion: apps/v1
-kind: DaemonSet
+kind: Deployment
 metadata:
   name: sealos-complik-admin
   namespace: sealos
   labels:
     app: sealos-complik-admin
 spec:
+  replicas: 1
   selector:
     matchLabels:
       app: sealos-complik-admin
@@ -75,8 +79,8 @@ spec:
       serviceAccountName: sealos-complik-admin
       containers:
         - name: backend
-          image: leonincs/sealos-complik-admin:xcq
-          imagePullPolicy: Always
+          image: ghcr.io/labring/sealos-complik-admin:0.3.0
+          imagePullPolicy: IfNotPresent
           env:
             - name: CONFIG_FILE
               value: /config/config.yaml

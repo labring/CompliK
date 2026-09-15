@@ -2,9 +2,14 @@ package procscanviolation
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"time"
 
+	mysqlDriver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"sealos-complik-admin/internal/modules/autoban"
 	"sealos-complik-admin/internal/modules/violationquery"
 )
 
@@ -12,30 +17,14 @@ type Repository struct {
 	db *gorm.DB
 }
 
-const procscanEffectiveViolationCondition = `
-(
-	JSON_UNQUOTE(JSON_EXTRACT(raw_payload, '$."进程信息"."是否违规"')) = 'true'
-	OR JSON_UNQUOTE(JSON_EXTRACT(raw_payload, '$.process_info.IsIllegal')) = 'true'
-	OR JSON_UNQUOTE(JSON_EXTRACT(raw_payload, '$.process_info.is_illegal')) = 'true'
-	OR JSON_UNQUOTE(JSON_EXTRACT(raw_payload, '$.is_illegal')) = 'true'
-	OR JSON_UNQUOTE(JSON_EXTRACT(raw_payload, '$.IsIllegal')) = 'true'
-	OR (
-		JSON_EXTRACT(raw_payload, '$."进程信息"."是否违规"') IS NULL
-		AND JSON_EXTRACT(raw_payload, '$.process_info.IsIllegal') IS NULL
-		AND JSON_EXTRACT(raw_payload, '$.process_info.is_illegal') IS NULL
-		AND JSON_EXTRACT(raw_payload, '$.is_illegal') IS NULL
-		AND JSON_EXTRACT(raw_payload, '$.IsIllegal') IS NULL
-		AND is_illegal = TRUE
-	)
-)
-`
+const procscanEffectiveViolationCondition = "is_illegal = TRUE"
 
 func NewRepository(db *gorm.DB) *Repository {
 	return &Repository{db: db}
 }
 
-func (r *Repository) CreateViolation(ctx context.Context, violation *ProcscanViolationEvent) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+func (r *Repository) CreateViolation(ctx context.Context, violation *ProcscanViolationEvent) (bool, error) {
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(violation).Error; err != nil {
 			return err
 		}
@@ -48,6 +37,119 @@ func (r *Repository) CreateViolation(ctx context.Context, violation *ProcscanVio
 
 		return nil
 	})
+	if err == nil {
+		return true, nil
+	}
+
+	var mysqlErr *mysqlDriver.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+		return false, nil
+	}
+
+	return false, err
+}
+
+func (r *Repository) GetViolationByEventID(
+	ctx context.Context,
+	eventID string,
+) (*ProcscanViolationEvent, error) {
+	var violation ProcscanViolationEvent
+	if err := r.db.WithContext(ctx).
+		Where("event_id = ?", eventID).
+		First(&violation).Error; err != nil {
+		return nil, err
+	}
+
+	return &violation, nil
+}
+
+func (r *Repository) WithEventIDLock(
+	ctx context.Context,
+	eventID string,
+	fn func(tx *gorm.DB, locked *ProcscanViolationEvent) error,
+) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var violation ProcscanViolationEvent
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("event_id = ?", eventID).
+			First(&violation).Error; err != nil {
+			return err
+		}
+
+		return fn(tx, &violation)
+	})
+}
+
+func (r *Repository) UpdateAutobanDecisionIfAttempt(
+	ctx context.Context,
+	tx *gorm.DB,
+	id uint64,
+	status string,
+	reason string,
+	attemptCount int,
+	nextRetryAt *time.Time,
+	expectedAttemptCount int,
+) (bool, error) {
+	if tx == nil {
+		return false, errors.New("missing transaction for autoban decision update")
+	}
+
+	result := tx.WithContext(ctx).Model(&ProcscanViolationEvent{}).
+		Where("id = ? AND autoban_attempt_count = ?", id, expectedAttemptCount).
+		Updates(map[string]any{
+			"autoban_status":        status,
+			"autoban_reason":        reason,
+			"autoban_attempt_count": attemptCount,
+			"autoban_next_retry_at": nextRetryAt,
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+
+	return result.RowsAffected > 0, nil
+}
+
+func (r *Repository) ListAutobanRetryCandidates(
+	ctx context.Context,
+	now time.Time,
+	limit int,
+) ([]ProcscanViolationEvent, error) {
+	if limit <= 0 {
+		limit = defaultAutobanRetryReconcileLimit
+	}
+
+	var violations []ProcscanViolationEvent
+	err := r.db.WithContext(ctx).
+		Where("event_id IS NOT NULL AND event_id <> ''").
+		Where("autoban_attempt_count < ?", maxAutobanAttempts).
+		Where("autoban_next_retry_at IS NOT NULL AND autoban_next_retry_at <= ?", now.UTC()).
+		Where("autoban_status = ?", autoban.DecisionFailed).
+		Order("autoban_next_retry_at ASC, id ASC").
+		Limit(limit).
+		Find(&violations).Error
+	if err != nil {
+		return nil, err
+	}
+
+	return violations, nil
+}
+
+func (r *Repository) UpdateAutobanDecision(
+	ctx context.Context,
+	id uint64,
+	status string,
+	reason string,
+	attemptCount int,
+	nextRetryAt *time.Time,
+) error {
+	return r.db.WithContext(ctx).Model(&ProcscanViolationEvent{}).
+		Where("id = ?", id).
+		Updates(map[string]any{
+			"autoban_status":        status,
+			"autoban_reason":        reason,
+			"autoban_attempt_count": attemptCount,
+			"autoban_next_retry_at": nextRetryAt,
+		}).Error
 }
 
 func (r *Repository) GetViolationsByNamespace(
