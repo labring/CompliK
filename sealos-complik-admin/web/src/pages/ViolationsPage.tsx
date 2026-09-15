@@ -1,10 +1,9 @@
 import { RefreshCw, Search } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Button,
-  ConfirmModal,
   DetailList,
   Drawer,
   EmptyState,
@@ -16,7 +15,9 @@ import {
   SurfaceCard,
 } from "../components/ui";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
-import { deleteViolationRecord as apiDeleteViolationRecord, listViolationRecordsPage } from "../lib/api";
+import { listViolationRecordsPage } from "../lib/api";
+import { banCreatePath } from "../lib/tenantActions";
+import { isLockableTenantNamespace } from "../lib/tenantNamespace";
 import { formatURLWithDeviceProfile, formatViolationTypeLabel } from "../lib/utils";
 import type { PaginatedViolationRecords, ViolationRecord, ViolationScope, ViolationTimeRange, ViolationType } from "../types";
 
@@ -24,7 +25,7 @@ export function ViolationsPage() {
   const navigate = useNavigate();
   const [tab, setTab] = useState<ViolationType>("complik");
   const [scope, setScope] = useState<ViolationScope>("violations");
-  const [timeRange, setTimeRange] = useState<ViolationTimeRange>("7d");
+  const [timeRange, setTimeRange] = useState<ViolationTimeRange>("all");
   const [page, setPage] = useState(1);
   const [keywordInput, setKeywordInput] = useState("");
   const [keyword, setKeyword] = useState("");
@@ -38,12 +39,13 @@ export function ViolationsPage() {
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [selected, setSelected] = useState<ViolationRecord | null>(null);
-  const [pendingDelete, setPendingDelete] = useState<ViolationRecord | null>(null);
+  const requestSequence = useRef(0);
 
   const rows = data.list;
   const totalPages = data.totalPages;
 
   const loadViolations = useCallback(async () => {
+    const sequence = ++requestSequence.current;
     setIsLoading(true);
     setError(null);
     try {
@@ -54,12 +56,18 @@ export function ViolationsPage() {
         keyword,
         timeRange,
       });
+      if (sequence !== requestSequence.current) {
+        return;
+      }
       if (nextData.totalPages > 0 && page > nextData.totalPages) {
         setPage(nextData.totalPages);
         return;
       }
       setData(nextData);
     } catch (err) {
+      if (sequence !== requestSequence.current) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "违规数据加载失败");
       setData({
         list: [],
@@ -69,7 +77,9 @@ export function ViolationsPage() {
         totalPages: 0,
       });
     } finally {
-      setIsLoading(false);
+      if (sequence === requestSequence.current) {
+        setIsLoading(false);
+      }
     }
   }, [keyword, page, scope, tab, timeRange]);
 
@@ -125,10 +135,10 @@ export function ViolationsPage() {
                 resetPage(() => setTimeRange(event.target.value as ViolationTimeRange));
               }}
             >
+              <option value="all">全部时间</option>
               <option value="24h">最近 24 小时</option>
               <option value="7d">最近 7 天</option>
               <option value="30d">最近 30 天</option>
-              <option value="all">全部时间</option>
             </Select>
           </Field>
           <Field label="搜索">
@@ -287,33 +297,26 @@ export function ViolationsPage() {
               </div>
             </div>
             <div className="button-row" style={{ marginTop: 20 }}>
-              <Button variant="secondary" onClick={() => navigate(`/namespaces/${selected.namespace}`)}>
-                查看 namespace 详情
-              </Button>
-              <Button variant="danger" onClick={() => setPendingDelete(selected)}>
-                删除记录
-              </Button>
+              {selected.namespace ? (
+                <Button variant="secondary" onClick={() => navigate(`/namespaces/${encodeURIComponent(selected.namespace)}`)}>
+                  查看 namespace 详情
+                </Button>
+              ) : null}
+              {selected.namespace && isLockableTenantNamespace(selected.namespace) ? (
+                <Button
+                  variant="primary"
+                  onClick={() =>
+                    navigate(banCreatePath(selected.namespace, selected.processName
+                      ? `进程违规：${selected.processName}`
+                      : selected.description))}
+                >
+                  封禁此租户
+                </Button>
+              ) : null}
             </div>
           </>
         ) : null}
       </Drawer>
-
-      <ConfirmModal
-        description={pendingDelete ? `删除后仅移除当前这条违规记录（namespace: ${pendingDelete.namespace}）。` : ""}
-        onClose={() => setPendingDelete(null)}
-        onConfirm={() => {
-          if (!pendingDelete) return;
-          void apiDeleteViolationRecord(pendingDelete.apiId, pendingDelete.type).then(() => {
-            if (selected?.id === pendingDelete.id) {
-              setSelected(null);
-            }
-            setPendingDelete(null);
-            void loadViolations();
-          });
-        }}
-        open={Boolean(pendingDelete)}
-        title="删除违规记录"
-      />
     </div>
   );
 }

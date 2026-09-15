@@ -1,8 +1,8 @@
+import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Button,
-  ConfirmModal,
   DetailList,
   Drawer,
   EmptyState,
@@ -18,13 +18,16 @@ import { MarkdownRenderer } from "../components/MarkdownRenderer";
 import { useAppData } from "../contexts/AppDataContext";
 import { useManagedOperatorOptions } from "../hooks/useOperatorOptions";
 import { buildBanScreenshotPreviewURL, listBanRecordsPage } from "../lib/api";
-import { summarizeMarkdown } from "../lib/utils";
+import { unbanCreatePath } from "../lib/tenantActions";
+import { isLockableTenantNamespace, tenantNamespaceHint } from "../lib/tenantNamespace";
+import { summarizeMarkdown, toDatetimeLocalValue } from "../lib/utils";
 import type { BanRecord, PaginatedRecords } from "../types";
 
 export function BansPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { banRecords, configRecords, createBanRecord, deleteBanRecord, unbanRecords } = useAppData();
+  const { banRecords, configRecords, createBanRecord, refreshAll, unbanRecords } = useAppData();
+  const [refreshing, setRefreshing] = useState(false);
   const [selected, setSelected] = useState<BanRecord | null>(null);
   const [open, setOpen] = useState(false);
   const [keyword, setKeyword] = useState(() => searchParams.get("namespace") ?? "");
@@ -39,7 +42,6 @@ export function BansPage() {
   });
   const [listError, setListError] = useState<string | null>(null);
   const [isListLoading, setIsListLoading] = useState(false);
-  const [pendingDelete, setPendingDelete] = useState<BanRecord | null>(null);
   const [namespace, setNamespace] = useState("");
   const [reason, setReason] = useState("");
   const [banStartTime, setBanStartTime] = useState("");
@@ -78,8 +80,15 @@ export function BansPage() {
   }, [screenshotPreviews]);
 
   useEffect(() => {
-    setKeyword(searchParams.get("namespace") ?? "");
+    const namespaceFromQuery = searchParams.get("namespace") ?? "";
+    setKeyword(namespaceFromQuery);
     setPage(1);
+    if (searchParams.get("create") === "1" && namespaceFromQuery) {
+      setNamespace(namespaceFromQuery);
+      setReason(searchParams.get("reason") ?? "");
+      setBanStartTime(toDatetimeLocalValue(new Date().toISOString()));
+      setOpen(true);
+    }
   }, [searchParams]);
 
   const loadRows = useCallback(async () => {
@@ -158,6 +167,10 @@ export function BansPage() {
     if (submitting) {
       return;
     }
+    if (!isLockableTenantNamespace(namespace.trim())) {
+      setFormError(tenantNamespaceHint());
+      return;
+    }
     if (!namespace.trim() || !reason.trim() || !banStartTime.trim() || !operatorName.trim()) {
       setFormError("namespace、描述、开始时间、操作人均为必填。");
       return;
@@ -188,7 +201,21 @@ export function BansPage() {
         kicker="Bans"
         title="封禁记录"
         description="录入和查看封禁记录，操作人从固定名单选择，描述使用纯文本输入，截图支持上传和粘贴。"
-        actions={<Button variant="primary" onClick={() => setOpen(true)}>新增封禁</Button>}
+        actions={
+          <>
+            <Button
+              disabled={refreshing}
+              variant="secondary"
+              onClick={() => {
+                setRefreshing(true);
+                void refreshAll().finally(() => setRefreshing(false));
+              }}
+            >
+              <RefreshCw size={16} /> {refreshing ? "刷新中..." : "刷新"}
+            </Button>
+            <Button variant="primary" onClick={() => setOpen(true)}>新增封禁</Button>
+          </>
+        }
       />
 
       <SurfaceCard>
@@ -265,6 +292,9 @@ export function BansPage() {
                     <Button variant="ghost" onClick={() => setSelected(item)}>
                       查看
                     </Button>
+                    <Button variant="secondary" onClick={() => navigate(unbanCreatePath(item.namespace))}>
+                      解封
+                    </Button>
                   </td>
                 </tr>
               ))}
@@ -337,11 +367,11 @@ export function BansPage() {
               )}
             </div>
             <div className="button-row" style={{ marginTop: 20 }}>
-              <Button variant="secondary" onClick={() => navigate(`/namespaces/${selected.namespace}`)}>
-                查看 namespace 详情
+              <Button variant="primary" onClick={() => navigate(unbanCreatePath(selected.namespace))}>
+                解封此租户
               </Button>
-              <Button variant="danger" onClick={() => setPendingDelete(selected)}>
-                删除记录
+              <Button variant="secondary" onClick={() => navigate(`/namespaces/${encodeURIComponent(selected.namespace)}`)}>
+                查看 namespace 详情
               </Button>
             </div>
           </>
@@ -360,8 +390,9 @@ export function BansPage() {
       >
         <div className="panel-stack">
           <Field label="namespace">
-            <Input placeholder="例如：prod-finance" value={namespace} onChange={(event) => setNamespace(event.target.value)} />
+            <Input placeholder="例如 ns-user-abc" value={namespace} onChange={(event) => setNamespace(event.target.value)} />
           </Field>
+          <p className="muted-text">{tenantNamespaceHint()}</p>
           <Field label="描述（TXT）">
             <div className="plain-text-input-shell">
               <textarea
@@ -474,22 +505,6 @@ export function BansPage() {
         ) : null}
       </Modal>
 
-      <ConfirmModal
-        description={pendingDelete ? `删除后将从当前前端列表中移除 namespace ${pendingDelete.namespace} 的封禁记录。` : ""}
-        onClose={() => setPendingDelete(null)}
-        onConfirm={() => {
-          if (!pendingDelete) return;
-          void deleteBanRecord(pendingDelete.apiId).then(() => {
-            if (selected?.id === pendingDelete.id) {
-              setSelected(null);
-            }
-            setPendingDelete(null);
-            void loadRows();
-          });
-        }}
-        open={Boolean(pendingDelete)}
-        title="删除封禁记录"
-      />
     </div>
   );
 }

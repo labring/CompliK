@@ -1,3 +1,5 @@
+import { getBasicAuthHeader } from "./auth";
+import { parseListPayload } from "./list";
 import { formatDateTime, toTimestamp } from "./utils";
 import type {
   BanRecord,
@@ -18,6 +20,9 @@ import type {
   UnbanRecord,
   ViolationListQuery,
   ViolationRecord,
+  AutobanPolicy,
+  AutobanPolicyRecord,
+  ProcscanRuleSet,
 } from "../types";
 
 type ApiErrorPayload = {
@@ -90,6 +95,7 @@ type ProcscanViolationDto = {
   match_rule?: string;
   label_action_status?: string;
   label_action_result?: string;
+  autoban_status?: string;
   message: string;
   is_illegal?: boolean;
   detected_at: string;
@@ -200,17 +206,193 @@ function buildDiscoveredListParams(query: DiscoveredListQuery) {
   return params;
 }
 
+export class ApiRequestError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+  }
+}
+
+const autobanPolicyConfigName = "autoban_policy";
+const autobanPolicyConfigType = "autoban_policy";
+
+export async function loadProcscanRuleSet(): Promise<ProcscanRuleSet> {
+  return request<ProcscanRuleSet>("/api/procscan/rules");
+}
+
+export async function loadProcscanRulesStatus(): Promise<boolean> {
+  const data = await request<{ v2_writes_enabled: boolean }>("/api/procscan/rules/status");
+  return data.v2_writes_enabled;
+}
+
+export async function validateProcscanRuleSet(ruleSet: ProcscanRuleSet) {
+  await request("/api/procscan/rules/validate", {
+    method: "POST",
+    body: JSON.stringify({
+      schema_version: ruleSet.schema_version,
+      rules: ruleSet.rules,
+      exemptions: ruleSet.exemptions,
+    }),
+  });
+}
+
+export async function saveProcscanRuleSet(ruleSet: ProcscanRuleSet): Promise<ProcscanRuleSet> {
+  return request<ProcscanRuleSet>("/api/procscan/rules", {
+    method: "PUT",
+    headers: {
+      "If-Match": `"${ruleSet.ruleset_revision}"`,
+    },
+    body: JSON.stringify({
+      schema_version: ruleSet.schema_version,
+      rules: ruleSet.rules,
+      exemptions: ruleSet.exemptions,
+    }),
+  });
+}
+
+export async function loadAutobanPolicy(): Promise<AutobanPolicyRecord> {
+  try {
+    const data = await request<ProjectConfigDto>(`/api/configs/${autobanPolicyConfigName}`);
+    return {
+      policy: normalizeAutobanPolicy(data.config_value),
+      exists: true,
+      updatedAt: formatDateTime(data.updated_at),
+    };
+  } catch (error) {
+    if (error instanceof ApiRequestError && error.status === 404) {
+      return { policy: defaultAutobanPolicy(), exists: false };
+    }
+    throw error;
+  }
+}
+
+export async function saveAutobanPolicy(policy: AutobanPolicy, exists: boolean) {
+  const body = {
+    config_name: autobanPolicyConfigName,
+    config_type: autobanPolicyConfigType,
+    description: "Admin automatic namespace ban policy",
+    config_value: policy,
+  };
+
+  await request(exists ? `/api/configs/${autobanPolicyConfigName}` : "/api/configs", {
+    method: exists ? "PUT" : "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function defaultAutobanPolicy(): AutobanPolicy {
+  return {
+    enabled: false,
+    dryRun: true,
+    operatorName: "system/autoban",
+    reasonPrefix: "Admin auto-ban",
+    sources: {
+      complik: { enabled: false },
+      procscan: { enabled: true },
+    },
+    processNameAllowlist: [],
+    processNameDenylist: [],
+    namespaceAllowlist: [],
+    namespaceDenylist: ["kube-system", "kube-public", "kube-node-lease", "sealos", "block-system"],
+  };
+}
+
+function asStringList(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+function readAutobanSource(value: unknown) {
+  if (typeof value === "boolean") {
+    return { enabled: value };
+  }
+
+  const record = readRecord(value);
+  return { enabled: record?.enabled === true };
+}
+
+function normalizeAutobanPolicy(value: unknown): AutobanPolicy {
+  const defaults = defaultAutobanPolicy();
+  const record = readRecord(value);
+  if (!record) {
+    return defaults;
+  }
+
+  const sources = readRecord(record.sources);
+  const readPolicyBoolean = (camel: string, snake: string, fallback: boolean) => {
+    if (typeof record[camel] === "boolean") return record[camel] as boolean;
+    if (typeof record[snake] === "boolean") return record[snake] as boolean;
+    return fallback;
+  };
+  const readString = (camel: string, snake: string, fallback: string) => {
+    if (typeof record[camel] === "string") return record[camel] as string;
+    if (typeof record[snake] === "string") return record[snake] as string;
+    return fallback;
+  };
+  const readList = (camel: string, snake: string, fallback: string[] = []) => {
+    if (Array.isArray(record[camel])) return asStringList(record[camel]);
+    if (Array.isArray(record[snake])) return asStringList(record[snake]);
+    return fallback;
+  };
+  return {
+    enabled: record.enabled === true,
+    dryRun: readPolicyBoolean("dryRun", "dry_run", defaults.dryRun),
+    operatorName: readString("operatorName", "operator_name", defaults.operatorName),
+    reasonPrefix: readString("reasonPrefix", "reason_prefix", defaults.reasonPrefix),
+    sources: {
+      complik: readAutobanSource(sources?.complik),
+      procscan: readAutobanSource(sources?.procscan),
+    },
+    processNameAllowlist: readList("processNameAllowlist", "process_name_allowlist"),
+    processNameDenylist: readList("processNameDenylist", "process_name_denylist"),
+    namespaceAllowlist: readList("namespaceAllowlist", "namespace_allowlist"),
+    namespaceDenylist: Object.prototype.hasOwnProperty.call(record, "namespaceDenylist")
+      ? asStringList(record.namespaceDenylist)
+      : Array.isArray(record.namespace_denylist)
+        ? asStringList(record.namespace_denylist)
+        : defaults.namespaceDenylist,
+  };
+}
+
 async function request<T>(input: RequestInfo | URL, init?: RequestInit): Promise<T> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 15000);
+  const onAbort = () => controller.abort();
+  if (init?.signal) {
+    if (init.signal.aborted) {
+      controller.abort();
+    } else {
+      init.signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
   const headers = new Headers(init?.headers);
   const shouldSetJSONContentType = !(init?.body instanceof FormData);
   if (shouldSetJSONContentType && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
+  const authorization = getBasicAuthHeader();
+  if (authorization && !headers.has("Authorization")) {
+    headers.set("Authorization", authorization);
+  }
 
-  const response = await fetch(input, {
-    headers,
-    ...init,
-  });
+  let response: Response;
+  try {
+    response = await fetch(input, {
+      ...init,
+      headers,
+      signal: controller.signal,
+    });
+  } finally {
+    window.clearTimeout(timeoutId);
+    init?.signal?.removeEventListener("abort", onAbort);
+  }
 
   if (!response.ok) {
     let payload: ApiErrorPayload | null = null;
@@ -220,7 +402,10 @@ async function request<T>(input: RequestInfo | URL, init?: RequestInit): Promise
       payload = null;
     }
 
-    throw new Error(payload?.message ?? payload?.error ?? `请求失败: ${response.status}`);
+    throw new ApiRequestError(
+      response.status,
+      payload?.message ?? payload?.error ?? `请求失败: ${response.status}`,
+    );
   }
 
   if (response.status === 204) {
@@ -371,6 +556,7 @@ function toProcscanViolationRecord(item: ProcscanViolationDto): ViolationRecord 
     matchRule: item.match_rule,
     labelActionStatus: item.label_action_status,
     labelActionResult: item.label_action_result,
+    autobanStatus: item.autoban_status,
     message: item.message,
     detectedAt: formatDateTime(item.detected_at),
     detectedAtMs: new Date(item.detected_at).getTime(),
@@ -424,8 +610,8 @@ function toDiscoveredPathRecord(item: DiscoveredPathDto): DiscoveredPathRecord {
 }
 
 export async function listConfigRecords() {
-  const data = await request<ProjectConfigDto[]>("/api/configs");
-  return data.map(toConfigRecord);
+  const data = await request<unknown>("/api/configs");
+  return parseListPayload<ProjectConfigDto>(data).map(toConfigRecord);
 }
 
 export async function listConfigRecordsPage(query: RecordListQuery): Promise<PaginatedRecords<ConfigRecord>> {
@@ -464,8 +650,8 @@ export async function updateConfigRecord(configName: string, input: UpdateConfig
 }
 
 export async function listCommitmentRecords() {
-  const data = await request<CommitmentDto[]>("/api/commitments");
-  return data.map(toCommitmentRecord);
+  const data = await request<unknown>("/api/commitments");
+  return parseListPayload<CommitmentDto>(data).map(toCommitmentRecord);
 }
 
 export async function listCommitmentRecordsPage(query: RecordListQuery): Promise<PaginatedRecords<CommitmentRecord>> {
@@ -485,7 +671,7 @@ export async function createCommitmentRecord(input: CreateCommitmentInput) {
     });
   } catch (error) {
     // Backward compatibility: older backends expose upload at POST /api/commitments.
-    if (error instanceof Error && error.message.includes("404")) {
+    if (error instanceof ApiRequestError && error.status === 404) {
       try {
         await request("/api/commitments", {
           method: "POST",
@@ -519,8 +705,8 @@ export function buildBanScreenshotPreviewURL(fileURL: string) {
 }
 
 export async function listBanRecords() {
-  const data = await request<BanDto[]>("/api/bans");
-  return data.map(toBanRecord);
+  const data = await request<unknown>("/api/bans");
+  return parseListPayload<BanDto>(data).map(toBanRecord);
 }
 
 export async function listBanRecordsPage(query: RecordListQuery): Promise<PaginatedRecords<BanRecord>> {
@@ -558,7 +744,7 @@ export async function createBanRecord(input: CreateBanInput) {
       body: formData,
     });
   } catch (error) {
-    if (error instanceof Error && error.message.includes("404")) {
+    if (error instanceof ApiRequestError && error.status === 404) {
       try {
         await request("/api/bans", {
           method: "POST",
@@ -587,8 +773,8 @@ export async function deleteBanRecord(id: number) {
 }
 
 export async function listUnbanRecords() {
-  const data = await request<UnbanDto[]>("/api/unbans");
-  return data.map(toUnbanRecord);
+  const data = await request<unknown>("/api/unbans");
+  return parseListPayload<UnbanDto>(data).map(toUnbanRecord);
 }
 
 export async function listUnbanRecordsPage(query: RecordListQuery): Promise<PaginatedRecords<UnbanRecord>> {
@@ -614,13 +800,13 @@ export async function deleteUnbanRecord(id: number) {
 
 export async function listViolationRecords() {
   const [complikData, procscanData] = await Promise.all([
-    request<ComplikViolationDto[]>("/api/complik-violations"),
-    request<ProcscanViolationDto[]>("/api/procscan-violations"),
+    request<unknown>("/api/complik-violations"),
+    request<unknown>("/api/procscan-violations"),
   ]);
 
   return [
-    ...complikData.filter(isComplikIllegal).map(toComplikViolationRecord),
-    ...procscanData.filter(isProcscanIllegal).map(toProcscanViolationRecord),
+    ...parseListPayload<ComplikViolationDto>(complikData).filter(isComplikIllegal).map(toComplikViolationRecord),
+    ...parseListPayload<ProcscanViolationDto>(procscanData).filter(isProcscanIllegal).map(toProcscanViolationRecord),
   ].sort((a, b) => toTimestamp(b.detectedAt) - toTimestamp(a.detectedAt));
 }
 
