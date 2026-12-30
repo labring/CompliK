@@ -28,7 +28,6 @@ spec:
         requests:
           cpu: 100m
           memory: 102Mi
-      serviceAccountName: test-db
       switchPolicy:
         type: Noop
       volumeClaimTemplates:
